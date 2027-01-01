@@ -21,6 +21,7 @@ from homeassistant.const import EVENT_HOMEASSISTANT_START, EVENT_HOMEASSISTANT_S
 from homeassistant.core import CoreState, callback
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.helpers.device_registry import DeviceEntry
 from homeassistant.helpers.event import async_track_time_interval
 
 from .const import (
@@ -169,6 +170,7 @@ class ShellyScheduleCoordinator:
         self._shelly_creds: dict[str, tuple[str, str]] = {}  # entity_id → (user, pw)
         self._display_names: dict[str, str] = {}    # entity_id → human-readable name
         self._sensors: dict[str, "ShellyScheduleSensor"] = {}  # entity_id → sensor
+        self._devices_loaded = False
 
         # Reverse lookup for backwards-compat (old `device` param in service calls)
         self._entity_by_name: dict[str, str] = {}   # display_name → entity_id
@@ -216,6 +218,7 @@ class ShellyScheduleCoordinator:
         name_by_user) so renames don't cause collisions.  unique_id is MAC-based
         so HA entity registry keeps entities stable across renames.
         """
+        self._devices_loaded = False
         try:
             from homeassistant.helpers import area_registry as ar
             from homeassistant.helpers import device_registry as dr
@@ -381,6 +384,7 @@ class ShellyScheduleCoordinator:
                 self.device_select.update_options(gen2_names)
             if self.gen1_device_select is not None:
                 self.gen1_device_select.update_options(gen1_names)
+            self._devices_loaded = True
 
         except Exception as exc:
             _LOGGER.exception("load_devices error: %s", exc)
@@ -513,13 +517,19 @@ async def _svc_update_sensors(coord: ShellyScheduleCoordinator, call: ServiceCal
 async def _svc_cleanup_orphaned_sensors(coord: ShellyScheduleCoordinator, call: ServiceCall) -> None:
     """Service: remove orphaned shelly_schedule sensor entities from the entity registry."""
     from homeassistant.helpers import entity_registry as er
+    if not coord._devices_loaded:
+        _LOGGER.warning("Sensor cleanup skipped: device discovery is not complete.")
+        return
     entity_reg = er.async_get(coord.hass)
-    active_entity_ids = set(coord._sensors.keys())
+    active_unique_ids = {sensor.unique_id for sensor in coord._sensors.values()}
     removed = []
     for entry in list(entity_reg.entities.values()):
         if (
-            entry.unique_id.startswith("shelly_schedule_")
-            and entry.entity_id not in active_entity_ids
+            entry.platform == DOMAIN
+            and entry.config_entry_id == coord.entry.entry_id
+            and entry.entity_id.startswith("sensor.")
+            and entry.unique_id.startswith("shelly_schedule_")
+            and entry.unique_id not in active_unique_ids
         ):
             entity_reg.async_remove(entry.entity_id)
             removed.append(entry.entity_id)
@@ -905,6 +915,51 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
 
     _LOGGER.info("Shelly Schedule loaded.")
+    return True
+
+
+def _normalize_shelly_identifier(value: str) -> str:
+    """Normalize the case and separators of a Shelly identifier."""
+    return value.replace(":", "").replace("-", "").casefold()
+
+
+async def async_remove_config_entry_device(
+    hass: HomeAssistant, config_entry: ConfigEntry, device_entry: DeviceEntry
+) -> bool:
+    """Allow HA to remove an empty device after its Shelly source is removed."""
+    from homeassistant.helpers import device_registry as dr, entity_registry as er
+
+    owner = getattr(device_entry, "config_entry_id", None)
+    if owner is not None:
+        if owner != config_entry.entry_id:
+            return False
+    elif config_entry.entry_id not in getattr(device_entry, "config_entries", ()):
+        return False
+    if getattr(device_entry, "parent_device_id", None) is not None:
+        return False
+
+    entity_reg = er.async_get(hass)
+    if er.async_entries_for_device(entity_reg, device_entry.id, include_disabled_entities=True):
+        return False
+
+    device_reg = dr.async_get(hass)
+    children = getattr(dr, "async_entries_for_parent_device", None)
+    if children is not None and children(device_reg, device_entry.id):
+        return False
+    if any(device.via_device_id == device_entry.id for device in device_reg.devices.values()):
+        return False
+
+    identifiers = {
+        _normalize_shelly_identifier(identifier)
+        for domain, identifier in device_entry.identifiers
+        if domain == "shelly"
+    }
+    if not identifiers:
+        return False
+    for source in hass.config_entries.async_entries("shelly"):
+        # Keep devices when the source identity is unknown, disabled, or offline.
+        if not source.unique_id or _normalize_shelly_identifier(source.unique_id) in identifiers:
+            return False
     return True
 
 
